@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HiLight-style alpha-channel BFSK transmitter</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden;
+               font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #scene { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  /* Communication layer: a black matte whose alpha (opacity) carries the data, composited by the GPU */
+  #matte { position: fixed; inset: 0; background: #000; opacity: 0; pointer-events: none; will-change: opacity; }
+  #panel { position: fixed; top: 16px; left: 16px; width: 360px; max-height: calc(100vh - 32px); overflow: auto;
+           background: rgba(255,255,255,.96); color: #111; border-radius: 10px; padding: 16px 18px;
+           box-shadow: 0 6px 24px rgba(0,0,0,.35); font-size: 13px; z-index: 10; }
+  #panel h1 { font-size: 16px; margin: 0 0 4px; }
+  #panel p.sub { margin: 0 0 12px; color: #555; }
+  label { display: block; margin: 8px 0 2px; font-weight: 600; }
+  input, select { width: 100%; box-sizing: border-box; padding: 5px 6px; font-size: 13px; }
+  .row { display: flex; gap: 8px; } .row > div { flex: 1; }
+  button { margin-top: 12px; width: 100%; padding: 9px; font-size: 14px; font-weight: 600; border: 0;
+           border-radius: 6px; background: #1f5fd1; color: #fff; cursor: pointer; }
+  #summary { margin-top: 10px; padding: 8px; background: #f1f3f6; border-radius: 6px; line-height: 1.5;
+             font-family: ui-monospace, Menlo, monospace; font-size: 12px; white-space: pre-wrap; }
+  #hud { position: fixed; right: 10px; bottom: 8px; color: rgba(255,255,255,.7); font: 11px ui-monospace, Menlo, monospace;
+         display: none; z-index: 5; text-shadow: 0 0 3px #000; }
+  .hint { color: #666; font-weight: 400; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="matte"></div>
+<div id="hud"></div>
+
+<div id="panel">
+  <h1>Alpha-channel BFSK transmitter</h1>
+  <p class="sub">Static picture + black communication layer whose translucency (α) encodes bits.
+     Bit 0 = α flickers at f0, bit 1 = α flickers at f1.</p>
+
+  <label>Preset (match your phone's camera frame rate)</label>
+  <select id="preset">
+    <option value="5,10,0.4">30 fps video — f0 5 Hz, f1 10 Hz, 0.4 s/bit (2.5 bps)</option>
+    <option value="10,15,0.2">60 fps video — f0 10 Hz, f1 15 Hz, 0.2 s/bit (5 bps)</option>
+    <option value="20,30,0.1" selected>240 fps slo-mo — f0 20 Hz, f1 30 Hz, 0.1 s/bit (10 bps, as in the paper)</option>
+    <option value="15,30,0.0667">240 fps slo-mo — f0 15 Hz, f1 30 Hz, 1/15 s/bit (15 bps, max for a 60 Hz screen)</option>
+    <option value="custom">Custom…</option>
+  </select>
+
+  <div class="row">
+    <div><label>f0 (Hz)</label><input id="f0" type="number" step="0.5" value="20"></div>
+    <div><label>f1 (Hz)</label><input id="f1" type="number" step="0.5" value="30"></div>
+    <div><label>Bit time (s)</label><input id="tsym" type="number" step="0.01" value="0.1"></div>
+  </div>
+
+  <div class="row">
+    <div><label>Δα (alpha difference)</label><input id="dalpha" type="number" step="0.05" min="0.01" max="1" value="0.1"></div>
+    <div><label>Gap between packets (s)</label><input id="idle" type="number" step="0.1" value="1.0"></div>
+  </div>
+
+  <label>Message <span class="hint">(several words separated by | are sent in turn)</span></label>
+  <input id="msg" value="HELLO|CMU|HEINZ|VITAL">
+
+  <label>Background picture <span class="hint">(optional; default is a generated landscape)</span></label>
+  <input id="img" type="file" accept="image/*">
+
+  <div id="summary"></div>
+  <button id="go">Start full-screen transmission</button>
+  <p class="hint" style="margin:8px 0 0">Esc stops. Press <b>i</b> during transmission to show/hide the small status line.</p>
+</div>
+
+<script>
+// ---------- packet format (must match decode.py) ----------
+// [idle gap: α = 0] [preamble: Barker-7 1110010] [length: 8 bits] [payload: UTF-8 bytes, MSB first]
+const PREAMBLE = [1,1,1,0,0,1,0];
+
+const $ = id => document.getElementById(id);
+const canvas = $("scene"), ctx = canvas.getContext("2d"), matte = $("matte"), hud = $("hud");
+let bgImage = null, running = false, t0 = 0, showHud = false;
+
+function bytesToBits(bytes) {
+  const bits = [];
+  for (const b of bytes) for (let i = 7; i >= 0; i--) bits.push((b >> i) & 1);
+  return bits;
+}
+function buildPacket(word) {
+  const payload = new TextEncoder().encode(word).slice(0, 255);
+  return [...PREAMBLE, ...bytesToBits([payload.length]), ...bytesToBits(payload)];
+}
+function cfg() {
+  const words = $("msg").value.split("|").map(s => s.trim()).filter(Boolean);
+  return {
+    f0: +$("f0").value, f1: +$("f1").value, tsym: +$("tsym").value,
+    dalpha: +$("dalpha").value, idle: +$("idle").value,
+    words: words.length ? words : ["HELLO"],
+  };
+}
+function packets(c) {
+  return c.words.map(w => { const bits = buildPacket(w); return { word: w, bits, dur: c.idle + bits.length * c.tsym }; });
+}
+
+// α as a function of time: square wave at f0 or f1 inside each bit, phase restarting every bit
+function alphaAt(t, c, pk, cycleDur) {
+  let tc = t % cycleDur, i = 0;
+  while (tc >= pk[i].dur) { tc -= pk[i].dur; i++; }
+  const p = pk[i];
+  if (tc < c.idle) return { a: 0, info: `packet "${p.word}" gap` };
+  const k = Math.floor((tc - c.idle) / c.tsym), tau = tc - c.idle - k * c.tsym;
+  const bit = p.bits[k], f = bit ? c.f1 : c.f0;
+  // +0.25 cycle offset keeps display-frame sample times away from the on/off edge (robust at f = refresh/2)
+  const on = ((f * tau + 0.25) % 1) < 0.5;
+  return { a: on ? c.dalpha : 0, info: `packet "${p.word}" bit ${k + 1}/${p.bits.length} = ${bit}` };
+}
+
+function updateSummary() {
+  const c = cfg(), pk = packets(c);
+  const warn = [];
+  if (Math.max(c.f0, c.f1) > 30) warn.push("! frequencies above 30 Hz cannot be shown on a 60 Hz screen");
+  if (Math.min(c.f0, c.f1) * c.tsym < 1) warn.push("! fewer than 1 cycle of f0 per bit: decoding gets unreliable");
+  $("summary").textContent =
+    `Raw bit rate      : ${(1 / c.tsym).toFixed(2)} bits/s\n` +
+    `Packets           : ${pk.map(p => `${p.word} (${p.bits.length} bits, ${p.dur.toFixed(1)} s)`).join(", ")}\n` +
+    `Camera needs      : > ${2 * Math.max(c.f0, c.f1)} fps (Nyquist)\n` +
+    `decode.py args    : --f0 ${c.f0} --f1 ${c.f1} --tsym ${c.tsym} --idle ${c.idle} --expect "${c.words.join("|")}"` +
+    (warn.length ? "\n" + warn.join("\n") : "");
+}
+
+// ---------- background picture ----------
+function drawScene() {
+  const w = canvas.width = innerWidth * devicePixelRatio, h = canvas.height = innerHeight * devicePixelRatio;
+  if (bgImage) {
+    const s = Math.max(w / bgImage.width, h / bgImage.height);
+    ctx.drawImage(bgImage, (w - bgImage.width * s) / 2, (h - bgImage.height * s) / 2, bgImage.width * s, bgImage.height * s);
+    return;
+  }
+  const sky = ctx.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, "#7fb6e8"); sky.addColorStop(0.6, "#f4d9a8"); sky.addColorStop(1, "#f0b27a");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = "#fff4d6"; ctx.beginPath(); ctx.arc(w * 0.72, h * 0.32, h * 0.08, 0, 2 * Math.PI); ctx.fill();
+  const hills = [["#6f9c6b", 0.62, 0.10], ["#4f7d55", 0.72, 0.08], ["#355e3f", 0.82, 0.06]];
+  hills.forEach(([col, base, amp], j) => {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(0, h);
+    for (let x = 0; x <= w; x += w / 200)
+      ctx.lineTo(x, h * (base - amp * Math.sin(x / w * Math.PI * (2 + j) + j) * 0.8 - amp * 0.3 * Math.sin(x / w * 17 + j)));
+    ctx.lineTo(w, h); ctx.fill();
+  });
+}
+$("img").onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const im = new Image(); im.onload = () => { bgImage = im; drawScene(); }; im.src = URL.createObjectURL(f);
+};
+addEventListener("resize", drawScene);
+
+// ---------- run loop ----------
+let C, PK, CYCLE;
+function frame(now) {
+  if (!running) return;
+  const t = (now - t0) / 1000, r = alphaAt(t, C, PK, CYCLE);
+  matte.style.opacity = r.a;
+  if (showHud) hud.textContent = `t=${t.toFixed(1)}s  ${r.info}  Δα=${C.dalpha}`;
+  requestAnimationFrame(frame);
+}
+function start() {
+  C = cfg(); PK = packets(C); CYCLE = PK.reduce((s, p) => s + p.dur, 0);
+  $("panel").style.display = "none"; document.body.style.cursor = "none";
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  running = true;
+  requestAnimationFrame(now => { t0 = now; frame(now); });
+}
+function stop() {
+  running = false; matte.style.opacity = 0; hud.style.display = "none"; showHud = false;
+  $("panel").style.display = "block"; document.body.style.cursor = "";
+}
+$("go").onclick = start;
+addEventListener("keydown", e => {
+  if (e.key === "Escape" && running) stop();
+  if (e.key === "i" && running) { showHud = !showHud; hud.style.display = showHud ? "block" : "none"; }
+});
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && running) stop(); });
+
+$("preset").onchange = () => {
+  const v = $("preset").value; if (v === "custom") return;
+  const [a, b, c] = v.split(",").map(Number); $("f0").value = a; $("f1").value = b; $("tsym").value = c; updateSummary();
+};
+document.querySelectorAll("#panel input").forEach(el => el.addEventListener("input", () => {
+  if (["f0", "f1", "tsym"].includes(el.id)) $("preset").value = "custom";
+  updateSummary();
+}));
+drawScene(); updateSummary();
+</script>
+</body>
+</html>
